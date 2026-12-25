@@ -23,7 +23,7 @@ html,body{min-height:100%;}body.booting>*{visibility:hidden}#bootScreen{display:
 <div class="modalbg" id="detailModal" onclick="if(event.target===this)closeModal()"><div class="modal" id="detailContent"></div></div>
 <script type="module">
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
-import { getAuth, GoogleAuthProvider, signInWithRedirect, getRedirectResult, onAuthStateChanged, signOut, setPersistence, browserLocalPersistence } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
+import { getAuth, GoogleAuthProvider, signInWithRedirect, getRedirectResult, onAuthStateChanged, signOut, setPersistence, indexedDBLocalPersistence, browserLocalPersistence } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 import { getFirestore, collection, doc, getDoc, setDoc, addDoc, updateDoc, deleteDoc, onSnapshot, serverTimestamp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 import { getStorage, ref, uploadBytes, getDownloadURL, deleteObject } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js';
 
@@ -37,7 +37,12 @@ const firebaseConfig = {
 };
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
-const authReady = setPersistence(auth, browserLocalPersistence);
+// Persist Google sign-in across refreshes and browser restarts. Prefer IndexedDB,
+// with Firebase's browser-local storage implementation as a fallback.
+const authReady = setPersistence(auth, indexedDBLocalPersistence).catch(async err => {
+  console.warn('IndexedDB persistence unavailable; falling back:', err);
+  return setPersistence(auth, browserLocalPersistence);
+});
 const db = getFirestore(app);
 const storage = getStorage(app);
 const provider = new GoogleAuthProvider();
@@ -93,7 +98,43 @@ $('photo').addEventListener('change',function(){const f=this.files[0];if(!f)retu
 $('sellForm').addEventListener('submit',publishListing);
 function startListingsListener(){if(unsubscribeListings)unsubscribeListings();unsubscribeListings=onSnapshot(collection(db,'listings'),snap=>{listings=snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(b.createdAt?.toMillis?.()||0)-(a.createdAt?.toMillis?.()||0));renderHome();renderListings();if($('profile').classList.contains('active'))renderMine()},err=>{console.error(err);alert('Could not load listings: '+err.message)})}
 let firstAuthResolution=true;
-async function initializeSession(){try{await authReady;await getRedirectResult(auth)}catch(e){console.error('Auth initialization:',e);alert('Google sign-in error: '+e.message)}onAuthStateChanged(auth,async user=>{currentUser=user;setAuthUI();if(user){await loadProfile();startListingsListener();if(firstAuthResolution)showPage('home')}else{if(unsubscribeListings)unsubscribeListings();unsubscribeListings=null;listings=[];renderHome();renderListings();$('myListings').innerHTML='<div class="empty">Sign in with Google to manage your profile and listings.</div>';if(firstAuthResolution)showPage('login')}if(firstAuthResolution){firstAuthResolution=false;document.body.classList.remove('booting')}})}
+let authCallbackRunning=false;
+async function handleAuthState(user){
+  if(authCallbackRunning)return;
+  authCallbackRunning=true;
+  try{
+    currentUser=user||null;
+    setAuthUI();
+    if(currentUser){
+      await loadProfile();
+      startListingsListener();
+      if(firstAuthResolution)showPage('home');
+    }else{
+      if(unsubscribeListings)unsubscribeListings();
+      unsubscribeListings=null;
+      listings=[];
+      renderHome();
+      renderListings();
+      $('myListings').innerHTML='<div class="empty">Sign in with Google to manage your profile and listings.</div>';
+      if(firstAuthResolution)showPage('login');
+    }
+  }catch(err){console.error('Session restore failed:',err)}
+  finally{
+    if(firstAuthResolution){firstAuthResolution=false;document.body.classList.remove('booting')}
+    authCallbackRunning=false;
+  }
+}
+async function initializeSession(){
+  try{await authReady}catch(e){console.error('Firebase persistence setup:',e)}
+  // Attach the auth observer before processing the redirect result so a restored
+  // account is never mistaken for a signed-out visitor during page refresh.
+  onAuthStateChanged(auth,user=>{handleAuthState(user)});
+  try{await getRedirectResult(auth)}catch(e){
+    console.error('Google redirect result:',e);
+    const message=String(e?.message||e);
+    if(!/no redirect operation|no pending redirect/i.test(message))console.warn('Google sign-in redirect could not be completed:',message);
+  }
+}
 setup();
 initializeSession();
 window.showPage=showPage;window.loginGoogle=loginGoogle;window.logout=logout;window.chooseCategory=chooseCategory;window.filterCategory=filterCategory;window.updateFields=updateFields;window.toggleFav=toggleFav;window.viewListing=viewListing;window.closeModal=closeModal;window.toggleSold=toggleSold;window.deleteListing=deleteListing;
